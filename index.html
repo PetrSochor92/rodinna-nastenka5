@@ -2421,16 +2421,29 @@ const TROPHY_CATALOG = [
             const ptsAdj = Number(hObj.points || spec.points || 0);
             mem.points = Math.round((Number(mem.points || 0) - ptsAdj) * 100) / 100;
             hObj.undone = true;
-            // Remove from countDoneTasks / earnedPointsFromTasks so task count & trophy/cup metrics drop immediately
             hObj.penalized = true;
             hObj.points = 0;
-            if (spec.taskId) {
-              const tObj = (state.tasks || []).find((x) => x.id === spec.taskId);
-              if (tObj) {
-                tObj.completed = false;
-                tObj.pendingApproval = false;
-                tObj._appliedLevelBonus = 0;
-              }
+            const matchingTask = (state.tasks || []).find((x) =>
+              (spec.taskId && x.id === spec.taskId) ||
+              (x.memberId === mem.id && String(x.title || "").trim().toLowerCase() === String(hObj.title || "").trim().toLowerCase())
+            );
+            if (matchingTask) {
+              matchingTask.completed = false;
+              matchingTask.pendingApproval = false;
+              matchingTask._appliedLevelBonus = 0;
+            } else {
+              state.tasks.push({
+                id: spec.taskId || ("t_undo_" + Date.now()),
+                memberId: mem.id,
+                title: String(hObj.title || "Vrácený úkol").replace(/\s*\(nesplněno do deadlinu\)$/i, "").trim(),
+                points: Math.max(1, Math.abs(ptsAdj) || 10),
+                periodicity: hObj.periodicity || "once",
+                weekdaysList: normalizeWeekdaysList(hObj.weekdaysList),
+                deadline: hObj.deadline || "",
+                completed: false,
+                pendingApproval: false,
+                favorite: false
+              });
             }
             recordMemberProgress(mem.id, `Undo: vrácen úkol z historie "${spec.title}"`, -ptsAdj, { skipNotification: true });
           }
@@ -3919,18 +3932,26 @@ function commitStateChange() {
                   }
                   if (parsed && parsed.familyCode) {
                     state.familyCode = parsed.familyCode;
+                    state.familySetupDone = true;
                     if (parsed.cloudConfig) {
                       state.cloudConfig = normalizeCloudConfig({ ...state.cloudConfig, ...parsed.cloudConfig });
-                      saveState();
                       connectRtdbStream();
                     }
+                    saveState();
                     const pulled = await pullStateFromCloud(false, parsed.familyCode);
-                    if (pulled) {
-                      modalConfig = null;
-                      render();
-                      return;
+                    if (!pulled) {
+                      // Ensure at least one usable member exists if cloud snapshot wasn't available yet
+                      if (!Array.isArray(state.members) || !state.members.length) {
+                        state.members = [
+                          normalizeMember({ id: "m1", name: "Rodič", role: "parent", pin: "", color: "#2563eb", points: 0 })
+                        ];
+                        state.activeMemberId = "m1";
+                        saveState();
+                      }
                     }
-                    showToast(`Kód ${parsed.familyCode} a nastavení cloudu uloženy – zkontrolujte připojení k Firebase.`);
+                    modalConfig = null;
+                    showToast(`Připojeno ke kódu ${parsed.familyCode}.`);
+                    render();
                     return;
                   }
                   return showToast("Neplatná data nebo nenalezená záloha.");
@@ -6667,7 +6688,7 @@ function renderBoard() {
         const active = getActiveMember();
         if (active && active.role === "child") {
           const myTasks = state.tasks
-            .filter((t) => t.memberId === active.id)
+            .filter((t) => t.memberId === active.id || (Array.isArray(t.sharedMemberIds) && t.sharedMemberIds.includes(active.id)))
             .filter((t) => !onlyFavoritesTasks || t.favorite);
           const visibleBacklog = state.backlog.filter((b) => !onlyFavoritesTasks || b.favorite);
 
@@ -6919,7 +6940,7 @@ function renderBoard() {
                 ${state.members.map((m) => {
                   const deficitEst = calculateWeeklyDeficitInterest(m.points);
                   const memberTasks = state.tasks
-                    .filter((t) => t.memberId === m.id)
+                    .filter((t) => t.memberId === m.id || (Array.isArray(t.sharedMemberIds) && t.sharedMemberIds.includes(m.id)))
                     .filter((t) => !onlyFavoritesTasks || t.favorite);
                   return `
                     <div class="member-col" style="border-top:4px solid ${escapeHtml(m.color)};">
@@ -7710,22 +7731,36 @@ function renderBoard() {
           return Number.isFinite(rawF) && rawF > 0 ? rawF : 1;
         };
 
+        const getAdultFactor = (mem) => {
+          if (!mem || mem.role !== "parent") return 1;
+          const rawA = Number((cfg.adultHandicaps && cfg.adultHandicaps[mem.id]) ?? 1);
+          return Number.isFinite(rawA) && rawA > 0 ? rawA : 1;
+        };
+
         const getEffectiveTasks = (mem) => {
           const raw = Number(countDoneTasks(mem.id, state) || 0);
+          const af = getAdultFactor(mem);
+          let val = raw * af;
           if (mem.role === "parent" && cfg.parentHandicapDiv2) {
-            return Math.round((raw / 2) * 100) / 100;
+            val = val / 2;
           }
-          const cf = getChildFactor(mem);
-          return Math.round((raw * cf) * 100) / 100;
+          if (mem.role === "child") {
+            val = raw * getChildFactor(mem);
+          }
+          return Math.round(val * 100) / 100;
         };
 
         const getEffectivePts = (mem) => {
           const raw = Number(earnedPointsFromTasks(mem.id, state) || 0);
+          const af = getAdultFactor(mem);
+          let val = raw * af;
           if (mem.role === "parent" && cfg.parentHandicapDiv2) {
-            return Math.round((raw / 2) * 100) / 100;
+            val = val / 2;
           }
-          const cf = getChildFactor(mem);
-          return Math.round((raw * cf) * 100) / 100;
+          if (mem.role === "child") {
+            val = raw * getChildFactor(mem);
+          }
+          return Math.round(val * 100) / 100;
         };
 
         const taskLeaderboard = pool.map((mem) => {
@@ -10171,8 +10206,26 @@ function renderBoard() {
                     </label>
                     <label style="display:flex;align-items:center;gap:8px;font-weight:700;font-size:0.86rem;cursor:pointer;">
                       <input id="travelParentHandicapCheck" type="checkbox" ${cfg.parentHandicapDiv2 ? "checked" : ""} style="width:auto;" />
-                      <span>⚖️ Handicap pro rodiče (body i úkoly rodičů se započítávají děleno dvěma ÷ 2)</span>
+                      <span>⚖️ Základní handicap pro rodiče (÷ 2)</span>
                     </label>
+                    <div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);">
+                      <div class="small" style="font-weight:700;margin-bottom:4px;">🧑 Jemný handicap pro dospělé / rodičovské profily:</div>
+                      ${state.members.filter((x) => x.role === "parent").map((ad) => {
+                        const curAH = Number((cfg.adultHandicaps && cfg.adultHandicaps[ad.id]) ?? 1);
+                        return `
+                          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;font-size:0.82rem;">
+                            <span>${escapeHtml(ad.name)}</span>
+                            <select class="adult-handicap-select" data-aid="${escapeHtml(ad.id)}" style="width:175px;padding:3px 6px;font-size:0.8rem;">
+                              <option value="0.25" ${curAH === 0.25 ? "selected" : ""}>× 0,25 (velký handicap)</option>
+                              <option value="0.5" ${curAH === 0.5 ? "selected" : ""}>× 0,5 (poloviční zápočet)</option>
+                              <option value="0.75" ${curAH === 0.75 ? "selected" : ""}>× 0,75 (lehký handicap)</option>
+                              <option value="1" ${curAH === 1 ? "selected" : ""}>× 1,0 (plný zápočet)</option>
+                              <option value="1.25" ${curAH === 1.25 ? "selected" : ""}>× 1,25 (bonusový násobič)</option>
+                            </select>
+                          </div>
+                        `;
+                      }).join("")}
+                    </div>
                     <div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);">
                       <div class="small" style="font-weight:700;margin-bottom:4px;">🧒 Handicap pro jednotlivé děti (např. starší vs. mladší dítě):</div>
                       ${state.members.filter((x) => x.role === "child").map((ch) => {
@@ -10214,6 +10267,12 @@ function renderBoard() {
                         const cid = sel.getAttribute("data-cid");
                         const val = Number(sel.value || 1);
                         if (cid) cfg.childHandicaps[cid] = (val === 0.5 || val === 0.75 || val === 1 || val === 1.25 || val === 1.5) ? val : 1;
+                      });
+                      if (!cfg.adultHandicaps || typeof cfg.adultHandicaps !== "object") cfg.adultHandicaps = {};
+                      document.querySelectorAll(".adult-handicap-select").forEach((sel) => {
+                        const aid = sel.getAttribute("data-aid");
+                        const val = Number(sel.value || 1);
+                        if (aid) cfg.adultHandicaps[aid] = (val === 0.25 || val === 0.5 || val === 0.75 || val === 1 || val === 1.25) ? val : 1;
                       });
                       modalConfig = null;
                       commitStateChange();
